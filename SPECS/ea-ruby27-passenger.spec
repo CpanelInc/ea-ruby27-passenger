@@ -73,7 +73,7 @@ URL: https://www.phusionpassenger.com
 Source: release-%{version}.tar.gz
 %else
 # Version floor is load-bearing: an older ea-passenger-src would silently build stale source.
-BuildRequires: ea-passenger-src >= 6.2.2-2
+BuildRequires: ea-passenger-src >= 6.3.0-1
 %endif
 Source1: passenger.logrotate
 Source2: rubygem-passenger.tmpfiles
