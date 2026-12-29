@@ -1,0 +1,118 @@
+From df73b248f1de324191f7afd70863b4696cf07d6f Mon Sep 17 00:00:00 2001
+From: Tinco Andringa <tinco@phusion.nl>
+Date: Tue, 15 Dec 2026 18:44:44 +0000
+Subject: [PATCH] Fix Core crash when a client disconnects during a non-instant app connect
+
+Backport of upstream df73b248f1 to Passenger 6.0.27 (el7 only).
+Fixes GHSA-qj8c-gwx5-98wg.
+---
+--- a/src/agent/Core/ApplicationPool/TestSession.h
++++ b/src/agent/Core/ApplicationPool/TestSession.h
+@@ -27,6 +27,7 @@
+ #define _PASSENGER_APPLICATION_POOL_TEST_SESSION_H_
+ 
+ #include <boost/thread.hpp>
++#include <functional>
+ #include <string>
+ #include <utility>
+ #include <cassert>
+@@ -70,6 +71,7 @@
+ 	mutable bool success;
+ 	mutable bool wantKeepAlive;
+ 	mutable bool forcingNonInstantConnect;
++	std::function<void ()> onInitiated;
+ 
+ public:
+ 	TestSession()
+@@ -182,7 +184,27 @@
+ 		forcingNonInstantConnect = true;
+ 	}
+ 
++	/**
++	 * Sets a callback that initiate() calls after the connection has been set up,
++	 * but before initiate() returns to the Core. It is called on the Core's event
++	 * loop thread, so tests can use it to deterministically put the client and app
++	 * connections in a specific state before the Core starts using the session.
++	 */
++	void setOnInitiated(const std::function<void ()> &callback) {
++		boost::lock_guard<boost::mutex> l(syncher);
++		onInitiated = callback;
++	}
++
+ 	virtual bool initiate() override {
++		bool result = initiateLocked();
++		if (onInitiated) {
++			onInitiated();
++		}
++		return result;
++	}
++
++private:
++	bool initiateLocked() {
+ 		boost::lock_guard<boost::mutex> l(syncher);
+ 
+ 		// Create a unique temporary directory for the socket
+@@ -231,6 +253,7 @@
+ 		}
+ 	}
+ 
++public:
+ 	virtual void close(bool _success, bool _wantKeepAlive = false) override {
+ 		boost::lock_guard<boost::mutex> l(syncher);
+ 		closed = true;
+--- a/src/agent/Core/Controller/CheckoutSession.cpp
++++ b/src/agent/Core/Controller/CheckoutSession.cpp
+@@ -251,6 +251,15 @@
+ 
+ 	TRACE_POINT();
+ 
++	// libev callbacks are not protected by any other reference to the request,
++	// so hold one until we're done with it. Both finishing session initiation
++	// and handling an error may write to the client. If that write fails, the
++	// client is disconnected and the request ended; without our reference the
++	// request would then be freed while code further up this call stack still
++	// uses it. Finishing session initiation can even forward the app's entire
++	// response synchronously, if the app has already responded by then.
++	self->refRequest(req, __FILE__, __LINE__);
++
+     ev_io_stop(self->getLoop(), io);
+ 	if (req->connectedWatcherTimout.active) {
+ 		ev_timer_stop(self->getLoop(), &req->connectedWatcherTimout);
+@@ -264,20 +273,20 @@
+ 			int err = errno;
+ 			SystemException e("Cannot check socket status", err);
+ 			self->handleSessionInitiationError(client, req, e);
+-			return;
+ 		} else if (connectError != 0) {
+ 			// connectError uses the same error codes as errno
+ 			SystemException e("Cannot connect socket", connectError);
+ 			self->handleSessionInitiationError(client, req, e);
+-			return;
++		} else {
++			self->finishInitiatingSession(client, req);
+ 		}
+-
+-		self->finishInitiatingSession(client, req);
+ 	} else {
+ 		// Something went very wrong
+ 		RuntimeException e("Unknown error occurred while waiting for socket connect to finish");
+ 		self->handleSessionInitiationError(client, req, e);
+ 	}
++
++	self->unrefRequest(req, __FILE__, __LINE__);
+ }
+ 
+ void
+@@ -287,9 +296,12 @@
+ 	Controller *self = static_cast<Controller *>(Controller::getServerFromClient(client));
+ 
+ 	TRACE_POINT();
++	// See onSessionSocketConnected() for why we hold a reference.
++	self->refRequest(req, __FILE__, __LINE__);
+ 	ev_io_stop(self->getLoop(), &req->connectedWatcher);
+ 	SystemException e("Waiting on socket connect timed out", ETIMEDOUT);
+ 	self->handleSessionInitiationError(client, req, e);
++	self->unrefRequest(req, __FILE__, __LINE__);
+ }
+ 
+ void

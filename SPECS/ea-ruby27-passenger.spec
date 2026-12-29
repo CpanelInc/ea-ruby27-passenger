@@ -43,7 +43,7 @@
 %define passenger_version 6.3.1
 %else
 %define passenger_version 6.0.27
-%global release_prefix 2
+%global release_prefix 3
 %endif
 
 %global _httpd_mmn         %(cat %{_root_includedir}/apache2/.mmn 2>/dev/null || echo missing-ea-apache24-devel)
@@ -109,6 +109,10 @@ Patch13:        el7-0004-Suppress-logging-of-empty-messages.patch
 Patch14:        el7-0005-Add-the-instance-registry-path-for-the-ea-ruby27-SCL.patch
 Patch15:        el7-0006-Use-ea-libcurl-instead-of-system-curl.patch
 Patch16:        el7-0007-Add-new-PassengerDisableHtaccess-directive.patch
+# el7-only security backports from upstream Passenger 6.3.1 (EA-13721).
+Patch17:        el7-0008-Give-builtin-engine-apps-the-real-client-address.patch
+Patch18:        el7-0009-Fix-Core-crash-when-a-client-disconnects.patch
+Patch19:        el7-0010-Scope-turbocache-entries-to-the-app-group.patch
 
 BuildRequires: tree
 
@@ -246,6 +250,11 @@ grep -rlZ -e '^#!/usr/bin/ruby$' -e '^#!/usr/bin/node$' . | xargs -0 -r sed -i -
 # leaves the pre-patch file in the source tree, which this package ships under
 # /opt/cpanel/ea-ruby27/src/ - handing every host a readable copy of the unfixed code.
 %patch7 -p1
+# Same no-backup rule: el7-only security backports, stacked after the era-matched
+# series exactly as they were generated and fuzz-0 tested (EA-13721).
+%patch17 -p1
+%patch18 -p1
+%patch19 -p1
 %else
 %patch0 -p1 -b .libuv
 %patch2 -p1 -b .nativelibdir
@@ -569,6 +578,12 @@ fi
 /opt/cpanel/ea-ruby27/src/passenger-release-%{version}/
 
 %changelog
+* Tue Dec 29 2026 Cory McIntire <cory.mcintire@webpros.com> - 6.0.27-3
+- EA-13721: Security fixes for the CentOS 7 build only: scope turbocache entries to
+  the application group (GHSA-q2j4-ch8r-whfq), report the real client address to apps
+  in the builtin engine (GHSA-rjcj-6x7g-8xcm), and fix a core crash when a client
+  disconnects during a non-instant app connect (GHSA-qj8c-gwx5-98wg).
+
 * Mon Dec 28 2026 Cory McIntire <cory.mcintire@webpros.com> - 6.3.1-2
 - EA-13722: Rebuild against ea-passenger-src 6.3.1-2
 
