@@ -1,0 +1,206 @@
+From 16d06bc50ce8a2783dfd3f2fcd800b6b17935bc2 Mon Sep 17 00:00:00 2001
+From: Camden Narzt <c.narzt@me.com>
+Date: Fri, 18 Dec 2026 16:29:16 +0000
+Subject: [PATCH] Scope turbocache entries to the app group
+
+Backport of upstream 16d06bc50c to Passenger 6.0.27 (el7 only).
+Fixes GHSA-q2j4-ch8r-whfq.
+---
+--- a/src/agent/Core/Controller/Hooks.cpp
++++ b/src/agent/Core/Controller/Hooks.cpp
+@@ -144,6 +144,7 @@
+ 	req->config = requestConfig;
+ 	req->bodyBytesBuffered = 0;
+ 	req->cacheKey = HashedStaticString();
++	req->cacheAppGroupName = NULL;
+ 	req->cacheControl = NULL;
+ 	req->varyCookie = NULL;
+ 	req->envvars = NULL;
+--- a/src/agent/Core/Controller/InitRequest.cpp
++++ b/src/agent/Core/Controller/InitRequest.cpp
+@@ -172,8 +172,25 @@
+ }
+ 
+ bool
+-Controller::respondFromTurboCache(Client *client, Request *req) {
+-	if (!turboCaching.isEnabled() || !turboCaching.responseCache.prepareRequest(this, req)) {
++Controller::respondFromTurboCache(Client *client, Request *req, const RequestAnalysis &analysis) {
++	if (!turboCaching.isEnabled()) {
++		return false;
++	}
++
++	// The cache is consulted before the app is selected, so scope the cache key
++	// to the app group that the web server routed this request to. Otherwise a
++	// response of one app could be served for another app's request.
++	const LString *appGroupName = NULL;
++	if (!mainConfig.singleAppMode) {
++		ServerKit::HeaderTable::Cell *appGroupNameCell = analysis.appGroupNameCell;
++		if (appGroupNameCell == NULL || appGroupNameCell->header->val.size == 0) {
++			// initializePoolOptions() rejects this request.
++			return false;
++		}
++		appGroupName = &appGroupNameCell->header->val;
++	}
++
++	if (!turboCaching.responseCache.prepareRequest(this, req, appGroupName)) {
+ 		return false;
+ 	}
+ 
+@@ -545,7 +562,7 @@
+ 		fillPoolOption(req, req->connectTimeout, "!~PASSENGER_APP_CONNECT_TIMEOUT");
+ 
+ 		initializeFlags(client, req, analysis);
+-		if (respondFromTurboCache(client, req)) {
++		if (respondFromTurboCache(client, req, analysis)) {
+ 			return;
+ 		}
+ 		initializePoolOptions(client, req, analysis);
+--- a/src/agent/Core/Controller/Request.h
++++ b/src/agent/Core/Controller/Request.h
+@@ -93,6 +93,8 @@
+ 	boost::uint64_t bodyBytesBuffered; // After dechunking
+ 
+ 	HashedStaticString cacheKey;
++	// The app group name that `cacheKey` is scoped to, or NULL in single-app mode.
++	const LString *cacheAppGroupName;
+ 	LString *cacheControl;
+ 	LString *varyCookie;
+ 	// Value of the `!~PASSENGER_ENV_VARS` header. This is different
+--- a/src/agent/Core/Controller.h
++++ b/src/agent/Core/Controller.h
+@@ -150,7 +150,7 @@
+ 
+ 	void initializeRemoteAddress(Client *client, Request *req);
+ 	void initializeFlags(Client *client, Request *req, RequestAnalysis &analysis);
+-	bool respondFromTurboCache(Client *client, Request *req);
++	bool respondFromTurboCache(Client *client, Request *req, const RequestAnalysis &analysis);
+ 	void initializePoolOptions(Client *client, Request *req, RequestAnalysis &analysis);
+ 	void fillPoolOptionsFromConfigCaches(Options &options, psg_pool_t *pool,
+ 		const ControllerRequestConfigPtr &requestConfigCache);
+--- a/src/agent/Core/ResponseCache.h
++++ b/src/agent/Core/ResponseCache.h
+@@ -48,7 +48,9 @@
+ class ResponseCache {
+ public:
+ 	static const unsigned int MAX_ENTRIES     = 8; // Fits in exactly 2 cache lines
+-	static const unsigned int MAX_KEY_LENGTH  = 256;
++	// Room for an app group name (usually the app root path) plus a typical
++	// host name and path.
++	static const unsigned int MAX_KEY_LENGTH  = 512;
+ 	static const unsigned int MAX_HEADER_SIZE = 4096;
+ 	static const unsigned int MAX_BODY_SIZE   = 1024 * 32;
+ 	static const unsigned int DEFAULT_HEURISTIC_FRESHNESS = 10;
+@@ -145,12 +147,15 @@
+ 	Header headers[MAX_ENTRIES];
+ 	Body bodies[MAX_ENTRIES];
+ 
+-	unsigned int calculateKeyLength(const LString * restrict host,
++	unsigned int calculateKeyLength(const LString * restrict appGroupName,
++		const LString * restrict host,
+ 		const LString * restrict varyCookie,
+ 		const StaticString &path)
+ 	{
+ 		unsigned int size =
+ 			1  // protocol flag
++			+ ((appGroupName != NULL) ? appGroupName->size : 0)
++			+ 1  // '\n'
+ 			+ ((host != NULL) ? host->size : 0)
+ 			+ 1  // '\n'
+ 			+ path.size()
+@@ -162,7 +167,19 @@
+ 		}
+ 	}
+ 
++	/**
++	 * The key is: protocol flag, app group name, '\n', Host header, '\n', path,
++	 * and optionally '\n' plus the vary cookie value.
++	 *
++	 * The app group name scopes entries to the application that produced them.
++	 * The Host header alone is not enough: it is client-controlled, and the web
++	 * server may route a request to a different application than the one that
++	 * normally serves that host (e.g. Nginx routes an absolute-form request line
++	 * such as `GET http://b.example/ HTTP/1.1` by the host in that line, but
++	 * forwards the client's Host header unchanged). See GHSA-q2j4-ch8r-whfq.
++	 */
+ 	void generateKey(bool https, const StaticString &path,
++		const LString * restrict appGroupName,
+ 		const LString * restrict host,
+ 		const LString * restrict varyCookie,
+ 		char * restrict output,
+@@ -178,6 +195,15 @@
+ 			pos = appendData(pos, end, "H", 1);
+ 		}
+ 
++		if (appGroupName != NULL) {
++			part = appGroupName->start;
++			while (part != NULL) {
++				pos = appendData(pos, end, part->data, part->size);
++				part = part->next;
++			}
++		}
++		pos = appendData(pos, end, "\n", 1);
++
+ 		if (host != NULL) {
+ 			part = host->start;
+ 			while (part != NULL) {
+@@ -395,13 +421,15 @@
+ 			https = req->https;
+ 		}
+ 
+-		unsigned int keySize = calculateKeyLength(req->host, req->varyCookie, path);
++		unsigned int keySize = calculateKeyLength(req->cacheAppGroupName,
++			req->host, req->varyCookie, path);
+ 		if (keySize == 0) {
+ 			return;
+ 		}
+ 
+ 		char *key = (char *) psg_pnalloc(req->pool, keySize);
+-		generateKey(https, path, req->host, req->varyCookie, key, keySize);
++		generateKey(https, path, req->cacheAppGroupName, req->host,
++			req->varyCookie, key, keySize);
+ 
+ 		Entry entry(lookup(StaticString(key, keySize)));
+ 		if (entry.valid()) {
+@@ -484,14 +512,22 @@
+ 	 * Prepares the request for caching operations (fetching and storing).
+ 	 * Returns whether caching operations are available for this request.
+ 	 *
++	 * `appGroupName` is the application group that the request is routed to,
++	 * which scopes the cache entry to that application. Pass NULL only when
++	 * there is a single application (single-app mode).
++	 *
+ 	 * @post result == !req->cacheKey.empty()
+ 	 */
+ 	template<typename Controller>
+-	bool prepareRequest(Controller *controller, Request *req) {
++	bool prepareRequest(Controller *controller, Request *req,
++		const LString *appGroupName)
++	{
+ 		if (req->upgraded() || req->host == NULL) {
+ 			return false;
+ 		}
+ 
++		req->cacheAppGroupName = appGroupName;
++
+ 		LString *varyCookieName = req->secureHeaders.lookup(PASSENGER_VARY_TURBOCACHE_BY_COOKIE);
+ 		if (varyCookieName == NULL && !req->config->defaultVaryTurbocacheByCookie.empty()) {
+ 			varyCookieName = (LString *) psg_palloc(req->pool, sizeof(LString));
+@@ -507,7 +543,8 @@
+ 			}
+ 		}
+ 
+-		unsigned int size = calculateKeyLength(req->host,
++		unsigned int size = calculateKeyLength(appGroupName,
++			req->host,
+ 			req->varyCookie,
+ 			StaticString(req->path.start->data, req->path.size));
+ 		if (size == 0) {
+@@ -525,7 +562,7 @@
+ 
+ 		char *key = (char *) psg_pnalloc(req->pool, size);
+ 		generateKey(req->https, StaticString(req->path.start->data, req->path.size),
+-			req->host, req->varyCookie, key, size);
++			appGroupName, req->host, req->varyCookie, key, size);
+ 		req->cacheKey = HashedStaticString(key, size);
+ 		return true;
+ 	}
