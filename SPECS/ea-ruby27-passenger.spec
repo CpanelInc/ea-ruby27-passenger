@@ -583,6 +583,7 @@ fi
   the application group (GHSA-q2j4-ch8r-whfq), report the real client address to apps
   in the builtin engine (GHSA-rjcj-6x7g-8xcm), and fix a core crash when a client
   disconnects during a non-instant app connect (GHSA-qj8c-gwx5-98wg).
+- Other distributions have these fixes in 6.3.1.
 
 * Mon Dec 28 2026 Cory McIntire <cory.mcintire@webpros.com> - 6.3.1-2
 - EA-13722: Rebuild against ea-passenger-src 6.3.1-2
