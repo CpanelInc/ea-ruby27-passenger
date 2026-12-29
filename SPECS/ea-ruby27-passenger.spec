@@ -23,7 +23,7 @@
 %define ruby_vendorlibdir   %(scl enable ea-ruby27 "ruby -rrbconfig -e 'puts RbConfig::CONFIG[%q|vendorlibdir|]'")
 
 # Doing release_prefix this way for Release allows for OBS-proof versioning, See EA-4590 for more details
-%define release_prefix 1
+%define release_prefix 2
 
 # TEMPORARY el7 CARVE-OUT - remove this whole conditional when el7 support is dropped.
 #
@@ -73,7 +73,7 @@ URL: https://www.phusionpassenger.com
 Source: release-%{version}.tar.gz
 %else
 # Version floor is load-bearing: an older ea-passenger-src would silently build stale source.
-BuildRequires: ea-passenger-src >= 6.3.1-1
+BuildRequires: ea-passenger-src >= 6.3.1-2
 %endif
 Source1: passenger.logrotate
 Source2: rubygem-passenger.tmpfiles
@@ -569,6 +569,9 @@ fi
 /opt/cpanel/ea-ruby27/src/passenger-release-%{version}/
 
 %changelog
+* Mon Dec 28 2026 Cory McIntire <cory.mcintire@webpros.com> - 6.3.1-2
+- EA-13722: Rebuild against ea-passenger-src 6.3.1-2
+
 * Mon Dec 28 2026 Cory McIntire <cory.mcintire@webpros.com> - 6.3.1-1
 - EA-13721: Build against ea-passenger-src 6.3.1
 
